@@ -27,13 +27,16 @@ struct ListItem {
 struct CfApiResponse<T> {
     success: bool,
     result: Option<T>,
+    #[serde(default)]
     errors: Vec<CfError>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 #[allow(dead_code)]
 struct CfError {
+    #[serde(default)]
     code: i32,
+    #[serde(default)]
     message: String,
 }
 
