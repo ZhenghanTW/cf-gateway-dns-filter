@@ -3,7 +3,7 @@ CF_ACCOUNT_ID=你的_Cloudflare_Account_ID
 CF_API_TOKEN=你的_Cloudflare_API_Token
 
 # 可選：以逗號分隔多個 blocklist URL
-BLOCKLIST_URLS=https://big.oisd.nl/domainswild
+BLOCKLIST_URLS=
 
 # 可選：以逗號分隔多個 allowlist URL
 ALLOWLIST_URLS=
