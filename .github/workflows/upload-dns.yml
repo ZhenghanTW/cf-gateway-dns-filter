@@ -4,13 +4,7 @@ on:
   schedule:
     - cron: "0 * * * *"
   workflow_dispatch:
-    inputs:
-      batch_tag:
-        description: "自訂批次標籤（留空則自動產生時間戳記）"
-        required: false
-        default: ""
-        type: string
-
+    
 permissions:
   contents: read
 
