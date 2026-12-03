@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       batch_tag:
-        description: "自訂批次標籤（留空則自動用時間戳記，確保互不干擾）"
+        description: "自訂批次標籤（留空則自動產生時間戳記）"
         required: false
         default: ""
         type: string
