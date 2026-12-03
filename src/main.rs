@@ -70,30 +70,33 @@ async fn main() -> Result<()> {
     let mode = env::var("MODE").unwrap_or_else(|_| "upload".to_string());
 
     let client = Client::builder()
-        .user_agent("cf-gateway-dns-filter-rust/0.2")
+        .user_agent("cf-gateway-dns-filter-rust/0.3")
         .timeout(Duration::from_secs(30))
         .build()?;
 
     match mode.as_str() {
         "clean" => {
             let target_prefix = env::var("TARGET_PREFIX")
-                .unwrap_or_else(|_| DEFAULT_PREFIX.to_string());
-            let target_rule = env::var("TARGET_RULE")
-                .unwrap_or_else(|_| DEFAULT_RULE_NAME.to_string());
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_PREFIX.to_string());
 
-            if target_prefix.trim().is_empty() {
-                bail!("清除模式必須指定非空的 TARGET_PREFIX，避免誤刪無關清單。");
-            }
+            let target_rule_prefix = env::var("TARGET_RULE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_RULE_NAME.to_string());
 
             println!(
-                "[MODE=clean] 開始獨立清除：規則='{}'，清單前綴='{}'",
-                target_rule, target_prefix
+                "[MODE=clean] 開始一鍵清除：規則前綴='{}'，清單前綴='{}'",
+                target_rule_prefix, target_prefix
             );
 
-            delete_dns_rule_by_name(&client, &account_id, &api_token, &target_rule).await?;
+            delete_dns_rules_by_prefix(&client, &account_id, &api_token, &target_rule_prefix).await?;
             delete_lists_by_prefix(&client, &account_id, &api_token, &target_prefix).await?;
 
-            println!("[MODE=clean] 清除完成，未建立任何新資源。");
+            println!("[MODE=clean] 清除完成。");
             Ok(())
         }
         "upload" => {
@@ -106,17 +109,28 @@ async fn main() -> Result<()> {
                 .parse()
                 .unwrap_or(false);
 
-            // 若未指定 BATCH_TAG，預設用 Unix 時間戳記，讓每次獨立上傳擁有獨立名稱，不干擾既有規則/清單
-            let batch_tag = env::var("BATCH_TAG").unwrap_or_else(|_| {
-                let secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                format!("{}", secs)
-            });
+            let batch_tag = match env::var("BATCH_TAG") {
+                Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
+                _ => {
+                    let secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    format!("{}", secs)
+                }
+            };
 
-            let list_prefix = format!("{}{}-", DEFAULT_PREFIX, batch_tag);
-            let rule_name = format!("{}-{}", DEFAULT_RULE_NAME, batch_tag);
+            let list_prefix = if batch_tag.is_empty() {
+                DEFAULT_PREFIX.to_string()
+            } else {
+                format!("{}{}-", DEFAULT_PREFIX, batch_tag)
+            };
+
+            let rule_name = if batch_tag.is_empty() {
+                DEFAULT_RULE_NAME.to_string()
+            } else {
+                format!("{}-{}", DEFAULT_RULE_NAME, batch_tag)
+            };
 
             let block_urls = parse_urls_env("BLOCKLIST_URLS");
             let allow_urls = parse_urls_env("ALLOWLIST_URLS");
@@ -186,7 +200,6 @@ async fn main() -> Result<()> {
                 println!("已建立清單：{} ({} 筆)", created.name, chunk.len());
                 created_lists.push(created);
 
-                // 稍微停頓降低 Cloudflare API 限流風險
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
 
@@ -374,11 +387,11 @@ async fn create_gateway_list(
     resp.result.context("Cloudflare 回傳成功但缺少 List 內容")
 }
 
-async fn delete_dns_rule_by_name(
+async fn delete_dns_rules_by_prefix(
     client: &Client,
     account_id: &str,
     token: &str,
-    rule_name: &str,
+    prefix: &str,
 ) -> Result<()> {
     let base_url = format!(
         "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
@@ -399,7 +412,7 @@ async fn delete_dns_rule_by_name(
 
     let mut deleted_count = 0;
     for rule in rules_resp.result.unwrap_or_default() {
-        if rule.name == rule_name {
+        if rule.name.starts_with(prefix) {
             println!("刪除 DNS 規則：{} ({})", rule.name, rule.id);
             let del_url = format!("{}/{}", base_url, rule.id);
             let del_resp: CfApiResponse<serde_json::Value> = client
@@ -413,9 +426,10 @@ async fn delete_dns_rule_by_name(
                 bail!("刪除規則 {} 失敗：{:?}", rule.id, del_resp.errors);
             }
             deleted_count += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
     }
-    println!("共刪除 {} 條名稱為 '{}' 的 DNS 規則。", deleted_count, rule_name);
+    println!("共刪除 {} 條前綴為 '{}' 的 DNS 規則。", deleted_count, prefix);
     Ok(())
 }
 
