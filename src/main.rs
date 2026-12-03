@@ -6,8 +6,8 @@ use std::env;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CHUNK_SIZE: usize = 1000; // Cloudflare Gateway 單一 List 上限為 1,000 筆
-const DEFAULT_PREFIX: &str = "Rust-DNS-AdBlock-";
-const DEFAULT_RULE_NAME: &str = "Rust-DNS-AdBlock-Rule";
+const DEFAULT_PREFIX: &str = "AdBlock-";
+const DEFAULT_RULE_NAME: &str = "AdBlock-Rule";
 
 #[derive(Serialize)]
 struct CreateListRequest {
