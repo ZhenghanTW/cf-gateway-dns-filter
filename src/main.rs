@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const CHUNK_SIZE: usize = 1000; // Cloudflare Gateway 單一 List 上限為 1,000 筆
 const DEFAULT_PREFIX: &str = "AdBlock-";
@@ -54,9 +54,8 @@ struct GatewayList {
 #[derive(Deserialize)]
 struct GatewayRule {
     id: String,
+    #[allow(dead_code)]
     name: String,
-    #[serde(default)]
-    traffic: String,
 }
 
 #[derive(Serialize)]
@@ -77,7 +76,7 @@ async fn main() -> Result<()> {
     let mode = env::var("MODE").unwrap_or_else(|_| "upload".to_string());
 
     let client = Client::builder()
-        .user_agent("cf-gateway-dns-filter-rust/0.3")
+        .user_agent("cf-gateway-dns-filter-rust/0.4")
         .timeout(Duration::from_secs(30))
         .build()?;
 
@@ -116,29 +115,6 @@ async fn main() -> Result<()> {
                 .parse()
                 .unwrap_or(false);
 
-            let batch_tag = match env::var("BATCH_TAG") {
-                Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
-                _ => {
-                    let secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    format!("{}", secs)
-                }
-            };
-
-            let list_prefix = if batch_tag.is_empty() {
-                DEFAULT_PREFIX.to_string()
-            } else {
-                format!("{}{}-", DEFAULT_PREFIX, batch_tag)
-            };
-
-            let rule_name = if batch_tag.is_empty() {
-                DEFAULT_RULE_NAME.to_string()
-            } else {
-                format!("{}-{}", DEFAULT_RULE_NAME, batch_tag)
-            };
-
             let block_urls = parse_urls_env("BLOCKLIST_URLS");
             let allow_urls = parse_urls_env("ALLOWLIST_URLS");
 
@@ -146,61 +122,61 @@ async fn main() -> Result<()> {
                 bail!("請至少設定一個 BLOCKLIST_URLS");
             }
 
-            println!(
-                "[MODE=upload] 開始上傳（比對現有清單、不重複新增網域；保留新清單與重疊清單、清理舊資源）"
-            );
-            println!("本次批次前綴：{} | 規則名稱：{}", list_prefix, rule_name);
+            println!("[MODE=upload] 開始比對並合併共同清單（固定前綴：{}，規則名稱：{}）", DEFAULT_PREFIX, DEFAULT_RULE_NAME);
 
             println!("正在下載與處理白名單...");
             let allowlist = fetch_and_parse_domains(&client, &allow_urls).await?;
             println!("白名單有效網域數：{}", allowlist.len());
 
-            println!("正在下載與處理封鎖清單...");
-            let mut blocklist = fetch_and_parse_domains(&client, &block_urls).await?;
-            blocklist.retain(|d| !allowlist.contains(d));
+            println!("正在下載與處理新封鎖清單...");
+            let mut new_blocklist = fetch_and_parse_domains(&client, &block_urls).await?;
+            new_blocklist.retain(|d| !allowlist.contains(d));
+            println!("新來源有效封鎖網域數：{}", new_blocklist.len());
 
-            // 查詢現存 AdBlock- 清單中的網域，避免重複新增相同網域
-            let existing_lists = list_gateway_lists(&client, &account_id, &api_token).await?;
-            let existing_domains =
-                collect_existing_domains(&client, &account_id, &api_token, &existing_lists, DEFAULT_PREFIX).await?;
-            println!("現存 '{}' 清單已收錄網域數：{}", DEFAULT_PREFIX, existing_domains.len());
-
-            let new_only_domains: HashSet<String> = blocklist
+            println!("正在讀取現存 '{}' 清單並比對...", DEFAULT_PREFIX);
+            let existing_lists = list_gateway_lists(&client, &account_id, &api_token)
+                .await?
                 .into_iter()
-                .filter(|d| !existing_domains.contains(d))
-                .collect();
+                .filter(|l| l.name.starts_with(DEFAULT_PREFIX))
+                .collect::<Vec<_>>();
 
-            let mut sorted_domains: Vec<String> = new_only_domains.into_iter().collect();
-            sorted_domains.sort();
+            let existing_domains =
+                collect_existing_domains(&client, &account_id, &api_token, &existing_lists).await?;
+            println!("現存清單網域數：{}", existing_domains.len());
 
-            if sorted_domains.len() > max_domains {
+            // 合併新舊網域並去重
+            let mut merged_domains: HashSet<String> = existing_domains.clone();
+            let added_count = new_blocklist.iter().filter(|d| !merged_domains.contains(*d)).count();
+            merged_domains.extend(new_blocklist);
+
+            println!(
+                "比對完成：新增 {} 筆網域，合併後共同網域總數：{}",
+                added_count,
+                merged_domains.len()
+            );
+
+            if merged_domains.len() > max_domains {
                 bail!(
-                    "新增封鎖網域數量（{}）超過上限（{}），已中止以防超過免費方案配額。",
-                    sorted_domains.len(),
+                    "合併後封鎖網域數量（{}）超過上限（{}），已中止以防超過配額。",
+                    merged_domains.len(),
                     max_domains
                 );
             }
 
-            if sorted_domains.is_empty() {
-                println!("沒有需要新增的網域，略過建立新清單與新規則。");
-                if !dry_run {
-                    cleanup_old_resources_keep_overlapping(
-                        &client,
-                        &account_id,
-                        &api_token,
-                        &rule_name,
-                        &[],
-                    )
-                    .await?;
-                }
-                println!("[MODE=upload] 處理完成！");
+            if merged_domains.is_empty() {
+                println!("沒有任何封鎖網域需要建立清單。");
                 return Ok(());
             }
 
+            let mut sorted_domains: Vec<String> = merged_domains.into_iter().collect();
+            sorted_domains.sort();
+
             let chunks: Vec<&[String]> = sorted_domains.chunks(CHUNK_SIZE).collect();
             println!(
-                "本次新增封鎖網域數：{}，將拆分為 {} 份 Cloudflare Lists（每份最多 {} 筆）。",
-                sorted_domains.len(),
+                "將拆分為 {} 份固定名稱清單（{}001 ~ {}{:03}，每份最多 {} 筆）。",
+                chunks.len(),
+                DEFAULT_PREFIX,
+                DEFAULT_PREFIX,
                 chunks.len(),
                 CHUNK_SIZE
             );
@@ -210,9 +186,17 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
+            // 先移除舊規則，再清掉舊清單，最後建立合併後的固定名稱清單與新規則
+            delete_dns_rules_by_prefix(&client, &account_id, &api_token, DEFAULT_RULE_NAME).await?;
+            for old_list in &existing_lists {
+                println!("移除舊清單以合併更新：{} ({})", old_list.name, old_list.id);
+                delete_gateway_list(&client, &account_id, &api_token, &old_list.id).await?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+
             let mut created_lists: Vec<GatewayList> = Vec::with_capacity(chunks.len());
             for (idx, chunk) in chunks.iter().enumerate() {
-                let name = format!("{}{:03}", list_prefix, idx + 1);
+                let name = format!("{}{:03}", DEFAULT_PREFIX, idx + 1);
                 let items = chunk
                     .iter()
                     .map(|domain| ListItem {
@@ -228,29 +212,23 @@ async fn main() -> Result<()> {
                         name: name.clone(),
                         list_type: "DOMAIN".to_string(),
                         items,
-                        description: format!("Batch {} managed by cf-gateway-dns-filter", batch_tag),
+                        description: "Merged DNS blocklist managed by cf-gateway-dns-filter"
+                            .to_string(),
                     },
                 )
                 .await?;
 
-                println!("已建立清單：{} ({} 筆)", created.name, chunk.len());
+                println!("已建立合併清單：{} ({} 筆)", created.name, chunk.len());
                 created_lists.push(created);
 
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
 
             let list_ids: Vec<String> = created_lists.into_iter().map(|l| l.id).collect();
-            create_dns_block_rule(&client, &account_id, &api_token, &rule_name, &list_ids).await?;
-            cleanup_old_resources_keep_overlapping(
-                &client,
-                &account_id,
-                &api_token,
-                &rule_name,
-                &list_ids,
-            )
-            .await?;
+            create_dns_block_rule(&client, &account_id, &api_token, DEFAULT_RULE_NAME, &list_ids)
+                .await?;
 
-            println!("[MODE=upload] 上傳與舊資源清理完成！");
+            println!("[MODE=upload] 共同清單比對與合併更新完成！");
             Ok(())
         }
         other => {
@@ -367,13 +345,9 @@ async fn collect_existing_domains(
     account_id: &str,
     token: &str,
     lists: &[GatewayList],
-    prefix: &str,
 ) -> Result<HashSet<String>> {
     let mut domains = HashSet::new();
     for list in lists {
-        if !list.name.starts_with(prefix) {
-            continue;
-        }
         let url = format!(
             "https://api.cloudflare.com/client/v4/accounts/{}/gateway/lists/{}/items",
             account_id, list.id
@@ -469,112 +443,6 @@ async fn create_gateway_list(
     resp.result.context("Cloudflare 回傳成功但缺少 List 內容")
 }
 
-async fn list_gateway_rules(
-    client: &Client,
-    account_id: &str,
-    token: &str,
-) -> Result<Vec<GatewayRule>> {
-    let url = format!(
-        "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
-        account_id
-    );
-    let resp: CfApiResponse<Vec<GatewayRule>> = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    if !resp.success {
-        bail!("查詢 Gateway Rules 失敗：{:?}", resp.errors);
-    }
-    Ok(resp.result.unwrap_or_default())
-}
-
-fn extract_referenced_list_ids(traffic: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut rest = traffic;
-    while let Some(pos) = rest.find('$') {
-        let after = &rest[pos + 1..];
-        let id: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if !id.is_empty() {
-            ids.push(id.clone());
-        }
-        rest = &after[id.len()..];
-    }
-    ids
-}
-
-async fn cleanup_old_resources_keep_overlapping(
-    client: &Client,
-    account_id: &str,
-    token: &str,
-    current_rule_name: &str,
-    new_list_ids: &[String],
-) -> Result<()> {
-    let all_lists = list_gateway_lists(client, account_id, token).await?;
-    let existing_list_ids: HashSet<String> = all_lists.iter().map(|l| l.id.clone()).collect();
-    let new_id_set: HashSet<String> = new_list_ids.iter().cloned().collect();
-    let mut keep_list_ids: HashSet<String> = new_list_ids.iter().cloned().collect();
-
-    let all_rules = list_gateway_rules(client, account_id, token).await?;
-    let base_rule_url = format!(
-        "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
-        account_id
-    );
-
-    let mut deleted_rules = 0;
-    for rule in all_rules {
-        if rule.name.starts_with(DEFAULT_RULE_NAME) && rule.name != current_rule_name {
-            for ref_id in extract_referenced_list_ids(&rule.traffic) {
-                if new_id_set.contains(&ref_id) && existing_list_ids.contains(&ref_id) {
-                    keep_list_ids.insert(ref_id);
-                }
-            }
-
-            println!("刪除舊 DNS 規則：{} ({})", rule.name, rule.id);
-            let del_url = format!("{}/{}", base_rule_url, rule.id);
-            let del_resp: CfApiResponse<serde_json::Value> = client
-                .delete(&del_url)
-                .bearer_auth(token)
-                .send()
-                .await?
-                .json()
-                .await?;
-            if !del_resp.success {
-                bail!("刪除舊規則 {} 失敗：{:?}", rule.id, del_resp.errors);
-            }
-            deleted_rules += 1;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-    }
-
-    let mut deleted_lists = 0;
-    let mut kept_lists = 0;
-    for list in all_lists {
-        if list.name.starts_with(DEFAULT_PREFIX) {
-            if keep_list_ids.contains(&list.id) {
-                kept_lists += 1;
-                continue;
-            }
-            println!("刪除舊清單：{} ({})", list.name, list.id);
-            delete_gateway_list(client, account_id, token, &list.id).await?;
-            deleted_lists += 1;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-    }
-
-    println!(
-        "清理完成：刪除 {} 條舊規則、{} 份舊清單，保留 {} 份清單（含新清單與重疊清單）。",
-        deleted_rules, deleted_lists, kept_lists
-    );
-    Ok(())
-}
-
 async fn delete_dns_rules_by_prefix(
     client: &Client,
     account_id: &str,
@@ -645,7 +513,7 @@ async fn create_dns_block_rule(
 
     let create_payload = CreateRuleRequest {
         name: rule_name.to_string(),
-        description: "Block ad/tracker domains via Rust upload".to_string(),
+        description: "Block ad/tracker domains via merged Rust upload".to_string(),
         action: "block".to_string(),
         enabled: true,
         traffic: expr,
