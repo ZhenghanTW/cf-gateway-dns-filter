@@ -11,4 +11,5 @@ ALLOWLIST_URLS=
 # Cloudflare Zero Trust 免費方案上限為 300,000 個網域（每份清單最多 1,000 筆，即最多 300 份清單）
 MAX_DOMAINS=300000
 
-DRY_RUN=true
+# 預設 false (測試模式 true)
+DRY_RUN= false
