@@ -24,6 +24,11 @@ struct ListItem {
 }
 
 #[derive(Deserialize)]
+struct GatewayListItem {
+    value: String,
+}
+
+#[derive(Deserialize)]
 struct CfApiResponse<T> {
     success: bool,
     result: Option<T>,
@@ -142,7 +147,7 @@ async fn main() -> Result<()> {
             }
 
             println!(
-                "[MODE=upload] 開始上傳（保留新清單與新規則、刪除舊資源；若舊規則引用清單與新清單重疊且仍存在則保留）"
+                "[MODE=upload] 開始上傳（比對現有清單、不重複新增網域；保留新清單與重疊清單、清理舊資源）"
             );
             println!("本次批次前綴：{} | 規則名稱：{}", list_prefix, rule_name);
 
@@ -154,20 +159,47 @@ async fn main() -> Result<()> {
             let mut blocklist = fetch_and_parse_domains(&client, &block_urls).await?;
             blocklist.retain(|d| !allowlist.contains(d));
 
-            let mut sorted_domains: Vec<String> = blocklist.into_iter().collect();
+            // 查詢現存 AdBlock- 清單中的網域，避免重複新增相同網域
+            let existing_lists = list_gateway_lists(&client, &account_id, &api_token).await?;
+            let existing_domains =
+                collect_existing_domains(&client, &account_id, &api_token, &existing_lists, DEFAULT_PREFIX).await?;
+            println!("現存 '{}' 清單已收錄網域數：{}", DEFAULT_PREFIX, existing_domains.len());
+
+            let new_only_domains: HashSet<String> = blocklist
+                .into_iter()
+                .filter(|d| !existing_domains.contains(d))
+                .collect();
+
+            let mut sorted_domains: Vec<String> = new_only_domains.into_iter().collect();
             sorted_domains.sort();
 
             if sorted_domains.len() > max_domains {
                 bail!(
-                    "封鎖網域數量（{}）超過上限（{}），已中止以防超過免費方案配額。",
+                    "新增封鎖網域數量（{}）超過上限（{}），已中止以防超過免費方案配額。",
                     sorted_domains.len(),
                     max_domains
                 );
             }
 
+            if sorted_domains.is_empty() {
+                println!("沒有需要新增的網域，略過建立新清單與新規則。");
+                if !dry_run {
+                    cleanup_old_resources_keep_overlapping(
+                        &client,
+                        &account_id,
+                        &api_token,
+                        &rule_name,
+                        &[],
+                    )
+                    .await?;
+                }
+                println!("[MODE=upload] 處理完成！");
+                return Ok(());
+            }
+
             let chunks: Vec<&[String]> = sorted_domains.chunks(CHUNK_SIZE).collect();
             println!(
-                "最終封鎖網域數：{}，將拆分為 {} 份 Cloudflare Lists（每份最多 {} 筆）。",
+                "本次新增封鎖網域數：{}，將拆分為 {} 份 Cloudflare Lists（每份最多 {} 筆）。",
                 sorted_domains.len(),
                 chunks.len(),
                 CHUNK_SIZE
@@ -328,6 +360,44 @@ async fn list_gateway_lists(
         bail!("查詢 Cloudflare Lists 失敗：{:?}", resp.errors);
     }
     Ok(resp.result.unwrap_or_default())
+}
+
+async fn collect_existing_domains(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+    lists: &[GatewayList],
+    prefix: &str,
+) -> Result<HashSet<String>> {
+    let mut domains = HashSet::new();
+    for list in lists {
+        if !list.name.starts_with(prefix) {
+            continue;
+        }
+        let url = format!(
+            "https://api.cloudflare.com/client/v4/accounts/{}/gateway/lists/{}/items",
+            account_id, list.id
+        );
+        let resp: CfApiResponse<Vec<GatewayListItem>> = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        if !resp.success {
+            bail!("查詢 List {} ({}) 項目失敗：{:?}", list.name, list.id, resp.errors);
+        }
+
+        if let Some(items) = resp.result {
+            for item in items {
+                domains.insert(item.value.trim().to_lowercase());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    Ok(domains)
 }
 
 async fn delete_gateway_list(
