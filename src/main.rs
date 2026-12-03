@@ -3,10 +3,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CHUNK_SIZE: usize = 1000; // Cloudflare Gateway 單一 List 上限為 1,000 筆
-const RULE_NAME: &str = "Rust-DNS-AdBlock-Rule";
-const LIST_PREFIX: &str = "Rust-AdBlock-List-";
+const DEFAULT_PREFIX: &str = "Rust-DNS-AdBlock-";
+const DEFAULT_RULE_NAME: &str = "Rust-DNS-AdBlock-Rule";
 
 #[derive(Serialize)]
 struct CreateListRequest {
@@ -30,6 +31,7 @@ struct CfApiResponse<T> {
 }
 
 #[derive(Deserialize, Debug)]
+#[allow(dead_code)]
 struct CfError {
     code: i32,
     message: String,
@@ -62,102 +64,139 @@ struct CreateRuleRequest {
 async fn main() -> Result<()> {
     let account_id = env::var("CF_ACCOUNT_ID").context("缺少 CF_ACCOUNT_ID")?;
     let api_token = env::var("CF_API_TOKEN").context("缺少 CF_API_TOKEN")?;
-    let max_domains: usize = env::var("MAX_DOMAINS")
-        .unwrap_or_else(|_| "300000".to_string())
-        .parse()
-        .context("MAX_DOMAINS 必須為數字")?;
-    let dry_run: bool = env::var("DRY_RUN")
-        .unwrap_or_else(|_| "true".to_string())
-        .parse()
-        .unwrap_or(true);
-
-    let block_urls = parse_urls_env("BLOCKLIST_URLS");
-    let allow_urls = parse_urls_env("ALLOWLIST_URLS");
-
-    if block_urls.is_empty() {
-        bail!("請至少設定一個 BLOCKLIST_URLS");
-    }
+    let mode = env::var("MODE").unwrap_or_else(|_| "upload".to_string());
 
     let client = Client::builder()
-        .user_agent("cf-gateway-dns-filter-rust/0.1")
-        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("cf-gateway-dns-filter-rust/0.2")
+        .timeout(Duration::from_secs(30))
         .build()?;
 
-    println!("正在下載與處理白名單...");
-    let allowlist = fetch_and_parse_domains(&client, &allow_urls).await?;
-    println!("白名單有效網域數：{}", allowlist.len());
+    match mode.as_str() {
+        "clean" => {
+            let target_prefix = env::var("TARGET_PREFIX")
+                .unwrap_or_else(|_| DEFAULT_PREFIX.to_string());
+            let target_rule = env::var("TARGET_RULE")
+                .unwrap_or_else(|_| DEFAULT_RULE_NAME.to_string());
 
-    println!("正在下載與處理封鎖清單...");
-    let mut blocklist = fetch_and_parse_domains(&client, &block_urls).await?;
-    blocklist.retain(|d| !allowlist.contains(d));
+            if target_prefix.trim().is_empty() {
+                bail!("清除模式必須指定非空的 TARGET_PREFIX，避免誤刪無關清單。");
+            }
 
-    let mut sorted_domains: Vec<String> = blocklist.into_iter().collect();
-    sorted_domains.sort();
+            println!(
+                "[MODE=clean] 開始獨立清除：規則='{}'，清單前綴='{}'",
+                target_rule, target_prefix
+            );
 
-    if sorted_domains.len() > max_domains {
-        bail!(
-            "封鎖網域數量（{}）超過上限（{}），已中止以防超過免費方案配額。",
-            sorted_domains.len(),
-            max_domains
-        );
-    }
+            delete_dns_rule_by_name(&client, &account_id, &api_token, &target_rule).await?;
+            delete_lists_by_prefix(&client, &account_id, &api_token, &target_prefix).await?;
 
-    let chunks: Vec<&[String]> = sorted_domains.chunks(CHUNK_SIZE).collect();
-    println!(
-        "最終封鎖網域數：{}，將拆分為 {} 份 Cloudflare Lists（每份最多 {} 筆）。",
-        sorted_domains.len(),
-        chunks.len(),
-        CHUNK_SIZE
-    );
+            println!("[MODE=clean] 清除完成，未建立任何新資源。");
+            Ok(())
+        }
+        "upload" => {
+            let max_domains: usize = env::var("MAX_DOMAINS")
+                .unwrap_or_else(|_| "300000".to_string())
+                .parse()
+                .context("MAX_DOMAINS 必須為數字")?;
+            let dry_run: bool = env::var("DRY_RUN")
+                .unwrap_or_else(|_| "false".to_string())
+                .parse()
+                .unwrap_or(false);
 
-    if dry_run {
-        println!("[DRY_RUN=true] 模擬完成，未對 Cloudflare 帳號做任何變更。");
-        return Ok(());
-    }
+            // 若未指定 BATCH_TAG，預設用 Unix 時間戳記，讓每次獨立上傳擁有獨立名稱，不干擾既有規則/清單
+            let batch_tag = env::var("BATCH_TAG").unwrap_or_else(|_| {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}", secs)
+            });
 
-    // 1. 取得現有 Lists 並清理舊的同前綴 Lists
-    let existing_lists = list_gateway_lists(&client, &account_id, &api_token).await?;
-    for list in existing_lists {
-        if list.name.starts_with(LIST_PREFIX) {
-            println!("刪除舊清單：{} ({})", list.name, list.id);
-            delete_gateway_list(&client, &account_id, &api_token, &list.id).await?;
+            let list_prefix = format!("{}{}-", DEFAULT_PREFIX, batch_tag);
+            let rule_name = format!("{}-{}", DEFAULT_RULE_NAME, batch_tag);
+
+            let block_urls = parse_urls_env("BLOCKLIST_URLS");
+            let allow_urls = parse_urls_env("ALLOWLIST_URLS");
+
+            if block_urls.is_empty() {
+                bail!("請至少設定一個 BLOCKLIST_URLS");
+            }
+
+            println!("[MODE=upload] 開始獨立上傳（不會刪除既有 Lists 或 Rules）");
+            println!("本次批次前綴：{} | 規則名稱：{}", list_prefix, rule_name);
+
+            println!("正在下載與處理白名單...");
+            let allowlist = fetch_and_parse_domains(&client, &allow_urls).await?;
+            println!("白名單有效網域數：{}", allowlist.len());
+
+            println!("正在下載與處理封鎖清單...");
+            let mut blocklist = fetch_and_parse_domains(&client, &block_urls).await?;
+            blocklist.retain(|d| !allowlist.contains(d));
+
+            let mut sorted_domains: Vec<String> = blocklist.into_iter().collect();
+            sorted_domains.sort();
+
+            if sorted_domains.len() > max_domains {
+                bail!(
+                    "封鎖網域數量（{}）超過上限（{}），已中止以防超過免費方案配額。",
+                    sorted_domains.len(),
+                    max_domains
+                );
+            }
+
+            let chunks: Vec<&[String]> = sorted_domains.chunks(CHUNK_SIZE).collect();
+            println!(
+                "最終封鎖網域數：{}，將拆分為 {} 份 Cloudflare Lists（每份最多 {} 筆）。",
+                sorted_domains.len(),
+                chunks.len(),
+                CHUNK_SIZE
+            );
+
+            if dry_run {
+                println!("[DRY_RUN=true] 模擬完成，未對 Cloudflare 帳號做任何變更。");
+                return Ok(());
+            }
+
+            let mut created_lists: Vec<GatewayList> = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let name = format!("{}{:03}", list_prefix, idx + 1);
+                let items = chunk
+                    .iter()
+                    .map(|domain| ListItem {
+                        value: domain.clone(),
+                    })
+                    .collect();
+
+                let created = create_gateway_list(
+                    &client,
+                    &account_id,
+                    &api_token,
+                    CreateListRequest {
+                        name: name.clone(),
+                        list_type: "DOMAIN".to_string(),
+                        items,
+                        description: format!("Batch {} managed by cf-gateway-dns-filter", batch_tag),
+                    },
+                )
+                .await?;
+
+                println!("已建立清單：{} ({} 筆)", created.name, chunk.len());
+                created_lists.push(created);
+
+                // 稍微停頓降低 Cloudflare API 限流風險
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+
+            let list_ids: Vec<String> = created_lists.into_iter().map(|l| l.id).collect();
+            create_dns_block_rule(&client, &account_id, &api_token, &rule_name, &list_ids).await?;
+
+            println!("[MODE=upload] 獨立上傳完成！");
+            Ok(())
+        }
+        other => {
+            bail!("不支援的 MODE：{}（請使用 upload 或 clean）", other);
         }
     }
-
-    // 2. 建立新的 Lists
-    let mut created_lists: Vec<GatewayList> = Vec::with_capacity(chunks.len());
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let name = format!("{}{:03}", LIST_PREFIX, idx + 1);
-        let items = chunk
-            .iter()
-            .map(|domain| ListItem {
-                value: domain.clone(),
-            })
-            .collect();
-
-        let created = create_gateway_list(
-            &client,
-            &account_id,
-            &api_token,
-            CreateListRequest {
-                name: name.clone(),
-                list_type: "DOMAIN".to_string(),
-                items,
-                description: "Managed by cf-gateway-dns-filter (Rust)".to_string(),
-            },
-        )
-        .await?;
-
-        println!("已建立清單：{} ({} 筆)", created.name, chunk.len());
-        created_lists.push(created);
-    }
-
-    // 3. 建立或更新 DNS 防火牆規則
-    let list_ids: Vec<String> = created_lists.into_iter().map(|l| l.id).collect();
-    upsert_dns_block_rule(&client, &account_id, &api_token, &list_ids).await?;
-
-    println!("同步完成！");
-    Ok(())
 }
 
 fn parse_urls_env(key: &str) -> Vec<String> {
@@ -193,31 +232,26 @@ async fn fetch_and_parse_domains(client: &Client, urls: &[String]) -> Result<Has
 }
 
 fn normalize_domain_line(raw: &str) -> Option<String> {
-    // 去除行內註解與前後空白
     let without_comment = raw.split(['#', '!']).next()?.trim();
     if without_comment.is_empty() {
         return None;
     }
 
-    // 跳過 AdBlock 例外規則或元素隱藏規則
     if without_comment.starts_with("@@") || without_comment.contains("##") {
         return None;
     }
 
-    // 處理 hosts 格式（例如：0.0.0.0 example.com 或 127.0.0.1 example.com）
     let mut candidate = without_comment
         .split_whitespace()
         .last()?
         .to_lowercase();
 
-    // 處理 AdBlock 語法（例如：||example.com^）
     if let Some(stripped) = candidate.strip_prefix("||") {
         candidate = stripped.split('^').next()?.to_string();
     }
 
     candidate = candidate.trim_matches('.').to_string();
 
-    // 基本網域格式檢查
     if candidate.is_empty()
         || candidate.len() > 253
         || !candidate.contains('.')
@@ -292,6 +326,26 @@ async fn delete_gateway_list(
     Ok(())
 }
 
+async fn delete_lists_by_prefix(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+    prefix: &str,
+) -> Result<()> {
+    let lists = list_gateway_lists(client, account_id, token).await?;
+    let mut deleted_count = 0;
+    for list in lists {
+        if list.name.starts_with(prefix) {
+            println!("刪除清單：{} ({})", list.name, list.id);
+            delete_gateway_list(client, account_id, token, &list.id).await?;
+            deleted_count += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    println!("共刪除 {} 份符合前綴 '{}' 的清單。", deleted_count, prefix);
+    Ok(())
+}
+
 async fn create_gateway_list(
     client: &Client,
     account_id: &str,
@@ -317,22 +371,17 @@ async fn create_gateway_list(
     resp.result.context("Cloudflare 回傳成功但缺少 List 內容")
 }
 
-async fn upsert_dns_block_rule(
+async fn delete_dns_rule_by_name(
     client: &Client,
     account_id: &str,
     token: &str,
-    list_ids: &[String],
+    rule_name: &str,
 ) -> Result<()> {
-    if list_ids.is_empty() {
-        return Ok(());
-    }
-
     let base_url = format!(
         "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
         account_id
     );
 
-    // 查詢是否已有同名規則，若有則先刪除再重建
     let rules_resp: CfApiResponse<Vec<GatewayRule>> = client
         .get(&base_url)
         .bearer_auth(token)
@@ -345,8 +394,10 @@ async fn upsert_dns_block_rule(
         bail!("查詢 Gateway Rules 失敗：{:?}", rules_resp.errors);
     }
 
+    let mut deleted_count = 0;
     for rule in rules_resp.result.unwrap_or_default() {
-        if rule.name == RULE_NAME {
+        if rule.name == rule_name {
+            println!("刪除 DNS 規則：{} ({})", rule.name, rule.id);
             let del_url = format!("{}/{}", base_url, rule.id);
             let del_resp: CfApiResponse<serde_json::Value> = client
                 .delete(&del_url)
@@ -356,12 +407,31 @@ async fn upsert_dns_block_rule(
                 .json()
                 .await?;
             if !del_resp.success {
-                bail!("刪除舊規則 {} 失敗：{:?}", rule.id, del_resp.errors);
+                bail!("刪除規則 {} 失敗：{:?}", rule.id, del_resp.errors);
             }
+            deleted_count += 1;
         }
     }
+    println!("共刪除 {} 條名稱為 '{}' 的 DNS 規則。", deleted_count, rule_name);
+    Ok(())
+}
 
-    // 組裝 Gateway DNS 過濾表示式：any(dns.domains[*] in $list_id)
+async fn create_dns_block_rule(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+    rule_name: &str,
+    list_ids: &[String],
+) -> Result<()> {
+    if list_ids.is_empty() {
+        return Ok(());
+    }
+
+    let base_url = format!(
+        "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
+        account_id
+    );
+
     let expr = list_ids
         .iter()
         .map(|id| format!("any(dns.domains[*] in ${})", id))
@@ -369,8 +439,8 @@ async fn upsert_dns_block_rule(
         .join(" or ");
 
     let create_payload = CreateRuleRequest {
-        name: RULE_NAME.to_string(),
-        description: "Block ad/tracker domains via Rust sync tool".to_string(),
+        name: rule_name.to_string(),
+        description: "Block ad/tracker domains via Rust independent upload".to_string(),
         action: "block".to_string(),
         enabled: true,
         traffic: expr,
@@ -391,6 +461,6 @@ async fn upsert_dns_block_rule(
         bail!("建立 DNS 規則失敗：{:?}", create_resp.errors);
     }
 
-    println!("已建立 DNS 阻擋規則：{}", RULE_NAME);
+    println!("已建立 DNS 阻擋規則：{}", rule_name);
     Ok(())
 }
