@@ -50,6 +50,8 @@ struct GatewayList {
 struct GatewayRule {
     id: String,
     name: String,
+    #[serde(default)]
+    traffic: String,
 }
 
 #[derive(Serialize)]
@@ -139,7 +141,9 @@ async fn main() -> Result<()> {
                 bail!("請至少設定一個 BLOCKLIST_URLS");
             }
 
-            println!("[MODE=upload] 開始獨立上傳（不會刪除既有 Lists 或 Rules）");
+            println!(
+                "[MODE=upload] 開始上傳（保留新清單與新規則、刪除舊資源；若舊規則引用清單與新清單重疊且仍存在則保留）"
+            );
             println!("本次批次前綴：{} | 規則名稱：{}", list_prefix, rule_name);
 
             println!("正在下載與處理白名單...");
@@ -205,8 +209,16 @@ async fn main() -> Result<()> {
 
             let list_ids: Vec<String> = created_lists.into_iter().map(|l| l.id).collect();
             create_dns_block_rule(&client, &account_id, &api_token, &rule_name, &list_ids).await?;
+            cleanup_old_resources_keep_overlapping(
+                &client,
+                &account_id,
+                &api_token,
+                &rule_name,
+                &list_ids,
+            )
+            .await?;
 
-            println!("[MODE=upload] 獨立上傳完成！");
+            println!("[MODE=upload] 上傳與舊資源清理完成！");
             Ok(())
         }
         other => {
@@ -387,6 +399,112 @@ async fn create_gateway_list(
     resp.result.context("Cloudflare 回傳成功但缺少 List 內容")
 }
 
+async fn list_gateway_rules(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+) -> Result<Vec<GatewayRule>> {
+    let url = format!(
+        "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
+        account_id
+    );
+    let resp: CfApiResponse<Vec<GatewayRule>> = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json()
+        .await?;
+
+    if !resp.success {
+        bail!("查詢 Gateway Rules 失敗：{:?}", resp.errors);
+    }
+    Ok(resp.result.unwrap_or_default())
+}
+
+fn extract_referenced_list_ids(traffic: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = traffic;
+    while let Some(pos) = rest.find('$') {
+        let after = &rest[pos + 1..];
+        let id: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !id.is_empty() {
+            ids.push(id.clone());
+        }
+        rest = &after[id.len()..];
+    }
+    ids
+}
+
+async fn cleanup_old_resources_keep_overlapping(
+    client: &Client,
+    account_id: &str,
+    token: &str,
+    current_rule_name: &str,
+    new_list_ids: &[String],
+) -> Result<()> {
+    let all_lists = list_gateway_lists(client, account_id, token).await?;
+    let existing_list_ids: HashSet<String> = all_lists.iter().map(|l| l.id.clone()).collect();
+    let new_id_set: HashSet<String> = new_list_ids.iter().cloned().collect();
+    let mut keep_list_ids: HashSet<String> = new_list_ids.iter().cloned().collect();
+
+    let all_rules = list_gateway_rules(client, account_id, token).await?;
+    let base_rule_url = format!(
+        "https://api.cloudflare.com/client/v4/accounts/{}/gateway/rules",
+        account_id
+    );
+
+    let mut deleted_rules = 0;
+    for rule in all_rules {
+        if rule.name.starts_with(DEFAULT_RULE_NAME) && rule.name != current_rule_name {
+            for ref_id in extract_referenced_list_ids(&rule.traffic) {
+                if new_id_set.contains(&ref_id) && existing_list_ids.contains(&ref_id) {
+                    keep_list_ids.insert(ref_id);
+                }
+            }
+
+            println!("刪除舊 DNS 規則：{} ({})", rule.name, rule.id);
+            let del_url = format!("{}/{}", base_rule_url, rule.id);
+            let del_resp: CfApiResponse<serde_json::Value> = client
+                .delete(&del_url)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .json()
+                .await?;
+            if !del_resp.success {
+                bail!("刪除舊規則 {} 失敗：{:?}", rule.id, del_resp.errors);
+            }
+            deleted_rules += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    let mut deleted_lists = 0;
+    let mut kept_lists = 0;
+    for list in all_lists {
+        if list.name.starts_with(DEFAULT_PREFIX) {
+            if keep_list_ids.contains(&list.id) {
+                kept_lists += 1;
+                continue;
+            }
+            println!("刪除舊清單：{} ({})", list.name, list.id);
+            delete_gateway_list(client, account_id, token, &list.id).await?;
+            deleted_lists += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    println!(
+        "清理完成：刪除 {} 條舊規則、{} 份舊清單，保留 {} 份清單（含新清單與重疊清單）。",
+        deleted_rules, deleted_lists, kept_lists
+    );
+    Ok(())
+}
+
 async fn delete_dns_rules_by_prefix(
     client: &Client,
     account_id: &str,
@@ -457,7 +575,7 @@ async fn create_dns_block_rule(
 
     let create_payload = CreateRuleRequest {
         name: rule_name.to_string(),
-        description: "Block ad/tracker domains via Rust independent upload".to_string(),
+        description: "Block ad/tracker domains via Rust upload".to_string(),
         action: "block".to_string(),
         enabled: true,
         traffic: expr,
