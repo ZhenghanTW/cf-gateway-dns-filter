@@ -1,0 +1,37 @@
+name: Clean CF DNS Filter
+
+on:
+  workflow_dispatch:
+    inputs:
+      prefix:
+        description: "要刪除的 List 前綴（預設 Rust-DNS-AdBlock-，會清掉所有同前綴批次）"
+        required: false
+        default: "Rust-DNS-AdBlock-"
+        type: string
+      rule_name:
+        description: "要精準刪除的單一 DNS Rule 名稱（選填，留空則只刪 Lists）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - env:
+          MODE: "clean"
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TARGET_PREFIX: ${{ inputs.prefix }}
+          TARGET_RULE: ${{ inputs.rule_name }}
+        run: ./target/release/cf-gateway-dns-filter
